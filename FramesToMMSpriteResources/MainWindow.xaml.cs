@@ -3243,8 +3243,7 @@ namespace FramesToMMSpriteResources
 
         private void CustomTextBox_ValueChanged(object sender, string text)
         {
-            var editBox = (sender as CustomTextBox)!;
-            var entry = (editBox.DataContext as AlsoKnownAsEntry)!;  
+            if (sender is not CustomTextBox editBox || editBox.DataContext is not AlsoKnownAsEntry entry) return;
             var animConf = GetCurrentAnimationConfig();
             var oldRange = animConf.AlsoKnownAs[entry.Name];
             animConf.AlsoKnownAs.Remove(entry.Name);
@@ -3254,23 +3253,20 @@ namespace FramesToMMSpriteResources
 
         private void AlsoKnownAsEditTextBox_DataContextChanged(FrameworkElement sender, DataContextChangedEventArgs args)
         {
-            var textBox = (sender as CustomTextBox)!;
-            var entry = (textBox.DataContext as AlsoKnownAsEntry)!;
+            if (sender is not CustomTextBox textBox || args.NewValue is not AlsoKnownAsEntry entry) return;
             textBox.Value = entry.Name;
         }
 
         private void AlsoFromCustomNumberBox_DataContextChanged(FrameworkElement sender, DataContextChangedEventArgs args)
         {
-            var textBox = (sender as CustomNumberBox)!;
-            var entry = (textBox.DataContext as AlsoKnownAsEntry)!;
+            if (sender is not CustomNumberBox textBox || args.NewValue is not AlsoKnownAsEntry entry) return;
             textBox.Value = entry.Range.From;
  
         }
 
         private void AlsoFromCustomNumberBox_ValueChanged(object sender, float? value)
         {
-            var editBox = (sender as CustomNumberBox)!;
-            var entry = (editBox.DataContext as AlsoKnownAsEntry)!;
+            if (sender is not CustomNumberBox editBox || editBox.DataContext is not AlsoKnownAsEntry entry || value == null) return;
             var animConf = GetCurrentAnimationConfig();
             entry.Range.From = (int)value!;
             animConf.AlsoKnownAs[entry.Name].From = entry.Range.From;
@@ -3279,15 +3275,13 @@ namespace FramesToMMSpriteResources
 
         private void AlsoToCustomNumberBox_DataContextChanged(FrameworkElement sender, DataContextChangedEventArgs args)
         {
-            var textBox = (sender as CustomNumberBox)!;
-            var entry = (textBox.DataContext as AlsoKnownAsEntry)!;
+            if (sender is not CustomNumberBox textBox || args.NewValue is not AlsoKnownAsEntry entry) return;
             textBox.Value = entry.Range.To;
         }
 
         private void AlsoToCustomNumberBox_ValueChanged(object sender, float? value)
         {
-            var editBox = (sender as CustomNumberBox)!;
-            var entry = (editBox.DataContext as AlsoKnownAsEntry)!;
+            if (sender is not CustomNumberBox editBox || editBox.DataContext is not AlsoKnownAsEntry entry || value == null) return;
             var animConf = GetCurrentAnimationConfig();
             entry.Range.To = (int)value!;
             animConf.AlsoKnownAs[entry.Name].To = entry.Range.To;
