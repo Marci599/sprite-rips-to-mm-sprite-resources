@@ -9,11 +9,13 @@ namespace FramesToMMSpriteResources
 {
     public class SpriteFrame
     {
-        public SKBitmap WriteableBitmap;
+        // null if everything got trimmed (the frame is nothing but background): there's nothing to draw
+        public SKBitmap? WriteableBitmap;
+        public bool IsEmpty => WriteableBitmap == null;
         public SKRectI CroppedRect;
         public IntVector2 OriginalSize;
 
-        public SpriteFrame(SKBitmap writeableBitmap, SKRectI croppedRect, IntVector2 originalSize)
+        public SpriteFrame(SKBitmap? writeableBitmap, SKRectI croppedRect, IntVector2 originalSize)
         {
             WriteableBitmap = writeableBitmap;
             CroppedRect = croppedRect;

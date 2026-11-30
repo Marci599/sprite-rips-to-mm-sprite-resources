@@ -2,6 +2,8 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading.Tasks;
 
@@ -37,99 +39,167 @@ namespace FramesToMMSpriteResources
             return cropped;
         }
 
+        // The bounds of the pixels that are kept (not background), as (left, top, right, bottom) with right / bottom exclusive.
+        // If there's nothing but background, the bounds are empty (0 x 0, in the middle of the image).
+        // Instead of looking at every pixel, it only scans inwards from the edges until it hits a kept pixel.
         public static (int left, int top, int right, int bottom) RectTrimColor(SKBitmap src, SubjectConfig subjectConfig, (byte r, byte g, byte b, byte a)? parsedBackgroundColor, ProcessingConfig processingConfig)
         {
-            IntVector2 size = new(src.Width, src.Height);
-            var pixels = src.GetPixelSpan();
+            EnsureBgra8888(src);
 
-            bool trimByAlpha = parsedBackgroundColor!.Value.a == 0 || processingConfig.RemoveBackground;
-            int left = size.X;
-            int top = size.Y;
-            int right = -1;
-            int bottom = -1;
-            
+            int width = src.Width;
+            int height = src.Height;
+            int rowBytes = src.RowBytes;
+            ReadOnlySpan<byte> pixels = src.GetPixelSpan();
 
-            double thr2 = processingConfig.ColorThreshold * processingConfig.ColorThreshold;
-            byte tr = parsedBackgroundColor?.r ?? 0;
-            byte tg = parsedBackgroundColor?.g ?? 0;
-            byte tb = parsedBackgroundColor?.b ?? 0;
-            byte ta = parsedBackgroundColor?.a ?? 0;
+            var background = new PixelMatcher(
+                trimByAlpha: parsedBackgroundColor!.Value.a == 0 || processingConfig.RemoveBackground,
+                r: parsedBackgroundColor?.r ?? 0,
+                g: parsedBackgroundColor?.g ?? 0,
+                b: parsedBackgroundColor?.b ?? 0,
+                a: parsedBackgroundColor?.a ?? 0,
+                threshold2: (long)processingConfig.ColorThreshold * processingConfig.ColorThreshold);
 
-            for (int y = 0; y < size.Y; y++)
+            // Top: first row with a kept pixel (that pixel is also the first left candidate)
+            int top = -1;
+            int left = width;
+            for (int y = 0; y < height && top < 0; y++)
             {
-                for (int x = 0; x < size.X; x++)
+                ReadOnlySpan<uint> row = GetRow(pixels, y, rowBytes, width);
+                for (int x = 0; x < width; x++)
                 {
-                    int idx = (y * size.X + x) * 4;
-                    byte b = pixels[idx + 0];
-                    byte g = pixels[idx + 1];
-                    byte r = pixels[idx + 2];
-                    byte a = pixels[idx + 3];
-
-                    bool keep;
-                    if (trimByAlpha)
+                    if (background.IsKept(row[x]))
                     {
-                        keep = a != 0;
+                        top = y;
+                        left = x;
+                        break;
                     }
-                    else
-                    {
-                        int dr = r - tr;
-                        int dg = g - tg;
-                        int db = b - tb;
-                        int da = a - ta;
-                        long dist2 = (long)dr * dr + (long)dg * dg + (long)db * db + (long)da * da;
-                        keep = dist2 > thr2;
-                    }
-
-                    if (!keep) continue;
-
-             
-                    if (x < left) left = x;
-                    if (y < top) top = y;
-                    if (x > right) right = x;
-                    if (y > bottom) bottom = y;
                 }
             }
 
-            if (right == -1 || bottom == -1)
+            if (top < 0)
             {
-    
-                return (0, 0, size.X, size.Y);
+                // nothing to keep: everything gets trimmed
+                return (width / 2, height / 2, width / 2, height / 2);
             }
 
-            right++;
-            bottom++;
-            return (left, top, right, bottom);
+            // Bottom: last row with a kept pixel
+            int bottom = top;
+            for (int y = height - 1; y > top; y--)
+            {
+                ReadOnlySpan<uint> row = GetRow(pixels, y, rowBytes, width);
+                bool hasKeptPixel = false;
+                for (int x = 0; x < width; x++)
+                {
+                    if (background.IsKept(row[x]))
+                    {
+                        hasKeptPixel = true;
+                        break;
+                    }
+                }
+                if (hasKeptPixel)
+                {
+                    bottom = y;
+                    break;
+                }
+            }
+
+            // Left / right: in each row only the part outside of the bounds found so far has to be checked
+            int right = -1;
+            for (int y = top; y <= bottom; y++)
+            {
+                ReadOnlySpan<uint> row = GetRow(pixels, y, rowBytes, width);
+                for (int x = 0; x < left; x++)
+                {
+                    if (background.IsKept(row[x]))
+                    {
+                        left = x;
+                        break;
+                    }
+                }
+                for (int x = width - 1; x > right; x--)
+                {
+                    if (background.IsKept(row[x]))
+                    {
+                        right = x;
+                        break;
+                    }
+                }
+            }
+
+            return (left, top, right + 1, bottom + 1);
         }
 
         public static void RemoveColorWithThresholdInPlace(SKBitmap bitmap, byte r, byte g, byte b, byte a, int colorThreshold, bool resetRGBtoo = false)
         {
-            var pixels = bitmap.GetPixelSpan();
-            int length = pixels.Length;
+            EnsureBgra8888(bitmap);
 
-            for (int i = 0; i < length; i += 4)
+            int width = bitmap.Width;
+            int height = bitmap.Height;
+            int rowBytes = bitmap.RowBytes;
+            Span<byte> pixels = bitmap.GetPixelSpan();
+            int thresholdSquared = colorThreshold * colorThreshold;
+
+            for (int y = 0; y < height; y++)
             {
-                byte pb = pixels[i + 0];
-                byte pg = pixels[i + 1];
-                byte pr = pixels[i + 2];
-                byte pa = pixels[i + 3];
-
-                if (IsWithinThreshold(pr, pg, pb, pa, r, g, b, a, colorThreshold))
+                Span<uint> row = MemoryMarshal.Cast<byte, uint>(pixels.Slice(y * rowBytes, width * 4));
+                for (int x = 0; x < row.Length; x++)
                 {
-                    if (resetRGBtoo)
+                    // BGRA in memory = 0xAARRGGBB as a little endian uint
+                    uint pixel = row[x];
+                    int db = (int)(pixel & 0xFF) - b;
+                    int dg = (int)((pixel >> 8) & 0xFF) - g;
+                    int dr = (int)((pixel >> 16) & 0xFF) - r;
+                    int da = (int)(pixel >> 24) - a;
+                    if ((dr * dr) + (dg * dg) + (db * db) + (da * da) <= thresholdSquared)
                     {
-                        pixels[i + 0] = 0;
-                        pixels[i + 1] = 0;
-                        pixels[i + 2] = 0;
-                        pixels[i + 3] = 0;
-                    }
-                    else
-                    {
-                        pixels[i + 3] = 0;
+                        row[x] = resetRGBtoo ? 0u : (pixel & 0x00FFFFFFu);
                     }
                 }
             }
 
             bitmap.NotifyPixelsChanged();
+        }
+
+        static ReadOnlySpan<uint> GetRow(ReadOnlySpan<byte> pixels, int y, int rowBytes, int width)
+        {
+            return MemoryMarshal.Cast<byte, uint>(pixels.Slice(y * rowBytes, width * 4));
+        }
+
+        static void EnsureBgra8888(SKBitmap bitmap)
+        {
+            if (bitmap.ColorType != SKColorType.Bgra8888)
+                throw new InvalidOperationException($"Unsupported pixel format: {bitmap.ColorType} (Bgra8888 expected)");
+        }
+
+        // Tells whether a pixel is kept or is background when trimming
+        private readonly struct PixelMatcher
+        {
+            private readonly bool _trimByAlpha;
+            private readonly int _r, _g, _b, _a;
+            private readonly long _threshold2;
+
+            public PixelMatcher(bool trimByAlpha, byte r, byte g, byte b, byte a, long threshold2)
+            {
+                _trimByAlpha = trimByAlpha;
+                _r = r;
+                _g = g;
+                _b = b;
+                _a = a;
+                _threshold2 = threshold2;
+            }
+
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            public bool IsKept(uint pixel)
+            {
+                if (_trimByAlpha)
+                    return (pixel >> 24) != 0;
+
+                long db = (long)(pixel & 0xFF) - _b;
+                long dg = (long)((pixel >> 8) & 0xFF) - _g;
+                long dr = (long)((pixel >> 16) & 0xFF) - _r;
+                long da = (long)(pixel >> 24) - _a;
+                return (dr * dr) + (dg * dg) + (db * db) + (da * da) > _threshold2;
+            }
         }
 
         public static bool IsWithinThreshold(byte pr, byte pg, byte pb, byte pa, byte r, byte g, byte b, byte a, int colorThreshold)

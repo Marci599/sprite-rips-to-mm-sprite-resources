@@ -16,7 +16,11 @@ namespace FramesToMMSpriteResources
 {
     internal sealed class ProcessedSprite : IDisposable
     {
-        public SKBitmap Image { get; }
+        // null if everything got trimmed: the frame stays in the animation with a size of 0 x 0
+        public SKBitmap? Image { get; }
+        public bool IsEmpty => Image == null;
+        public int Width => Image?.Width ?? 0;
+        public int Height => Image?.Height ?? 0;
         public IntVector2 OriginalSize { get; }
         public IntVector2 TrimOffset { get; }
         public IntVector2 FrameOffset { get; }
@@ -25,7 +29,7 @@ namespace FramesToMMSpriteResources
         public JsonObject? OldFrameJson { get; }
  
 
-        public ProcessedSprite(SKBitmap image, IntVector2 originalSize, IntVector2 trimOffset, IntVector2 frameOffset, int multiplyDelayBy, string animationName, JsonObject? oldFrameJson)
+        public ProcessedSprite(SKBitmap? image, IntVector2 originalSize, IntVector2 trimOffset, IntVector2 frameOffset, int multiplyDelayBy, string animationName, JsonObject? oldFrameJson)
         {
             Image = image;
             OriginalSize = originalSize;
@@ -36,7 +40,7 @@ namespace FramesToMMSpriteResources
             OldFrameJson = oldFrameJson;
         }
 
-        public void Dispose() => Image.Dispose();
+        public void Dispose() => Image?.Dispose();
     }
 
     internal sealed class LayoutInfo
@@ -162,10 +166,12 @@ namespace FramesToMMSpriteResources
                 
 
                 int spritesCount = 0;
-                int spritesCountMultiplied = 0;
                 string animationPath = Path.Combine(MainWindow.WorkingPath, subjectName, animationName);
 
-                var spritePaths = GetOrderedSpritePaths(animationPath, animationConfig);
+                var (spritePaths, spriteFrameConfigs) = GetSpriteFrames(animationPath, animationConfig);
+
+                // Summed up front: adding to it inside the parallel loop would lose increments
+                int spritesCountMultiplied = spriteFrameConfigs.Sum(frameConfig => frameConfig.MultipyDelayBy);
 
                 var localSprites = new ProcessedSprite[spritePaths.Length];
 
@@ -174,21 +180,13 @@ namespace FramesToMMSpriteResources
                     MaxDegreeOfParallelism = Environment.ProcessorCount
                 };
 
-                if (animationConfig.FrameCongfigs.Count > spritePaths.Length)
-                {
-                    animationConfig.FrameCongfigs.RemoveRange(
-                        spritePaths.Length,
-                        animationConfig.FrameCongfigs.Count - spritePaths.Length);
-                }
-
                 Parallel.For(0, spritePaths.Length, parallelOptions, i =>
                 {
                     var spritePath = spritePaths[i];
-                    FrameConfig frameConfig = animationConfig.FrameCongfigs[i];
+                    FrameConfig frameConfig = spriteFrameConfigs[i];
                     IntVector2 frameOffset = frameConfig.Offset;
-                    spritesCountMultiplied += frameConfig.MultipyDelayBy;
 
-                    SKBitmap working = SKBitmap.Decode(spritePath)
+                    SKBitmap? working = DecodeAsBgra8888(spritePath)
                         ?? throw new InvalidOperationException($"Failed to decode sprite: {spritePath}");
 
                     var originalSize = new IntVector2(working.Width, working.Height);
@@ -227,23 +225,17 @@ namespace FramesToMMSpriteResources
 
                       
 
-                        SKBitmap imgAfterTrim = working;
-                            
-
                         if (processingConfig.CropLeft || processingConfig.CropTop || processingConfig.CropRight || processingConfig.CropBottom)
                         {
-                            (imgAfterTrim, offset) = TrimColor(working, processingConfig, currentParsedColor);
+                            (SKBitmap? imgAfterTrim, offset) = TrimColor(working, processingConfig, currentParsedColor);
                             if (!ReferenceEquals(imgAfterTrim, working))
                             {
                                 working.Dispose();
-                                working = imgAfterTrim;
+                                working = imgAfterTrim; // null if everything got trimmed
                             }
                         }
-                        
 
-                        
-
-                        if (programConfig.AssetConfig!.IsHd)
+                        if (working != null && programConfig.AssetConfig!.IsHd)
                         {
                             var even = EnsureEvenDimensions(working);
                             if (!ReferenceEquals(even, working))
@@ -369,18 +361,23 @@ namespace FramesToMMSpriteResources
             string extension = ".png";
 
             var spritesheetPath = Path.Combine(outputDir, subjectName + extension);
-            var spritesheetPath2x = spritesheetPath;
 
             if (programConfig.AssetConfig!.IsHd)
             {
                 int halfW = Math.Max(1, (sheetImage.Width + 1) / 2);
                 int halfH = Math.Max(1, (sheetImage.Height + 1) / 2);
                 using var sheetHalf = ResizeBitmap(sheetImage, halfW, halfH, new SKSamplingOptions(SKFilterMode.Nearest, SKMipmapMode.None));
-                SaveBitmapToFile(sheetHalf, spritesheetPath);
-                spritesheetPath2x = Path.Combine(outputDir, subjectName + "@2x" + extension);
-            }
+                var spritesheetPath2x = Path.Combine(outputDir, subjectName + "@2x" + extension);
 
-            SaveBitmapToFile(sheetImage, spritesheetPath2x);
+                // The two encodings don't depend on each other
+                await Task.WhenAll(
+                    Task.Run(() => SaveBitmapToFile(sheetHalf, spritesheetPath)),
+                    Task.Run(() => SaveBitmapToFile(sheetImage, spritesheetPath2x)));
+            }
+            else
+            {
+                SaveBitmapToFile(sheetImage, spritesheetPath);
+            }
 
             var options = new JsonSerializerOptions { WriteIndented = true };
             File.WriteAllText(spriteFilePath, payload.ToJsonString(options));
@@ -395,15 +392,14 @@ namespace FramesToMMSpriteResources
         {
             Directory.CreateDirectory(Path.GetDirectoryName(path)!);
 
-            using var image = SKImage.FromBitmap(bmp);
-
-            using var data = image.Encode(SKEncodedImageFormat.Png, 100);
-
+            // Encodes the bitmap's pixels directly (SKImage.FromBitmap would copy the whole sheet first)
+            using var data = bmp.Encode(SKEncodedImageFormat.Png, 100);
 
             if (data == null)
                 throw new InvalidOperationException($"Failed to encode image: {path}");
 
-            using var stream = File.OpenWrite(path);
+            // File.Create empties the old file, File.OpenWrite left its end there when the new one was smaller
+            using var stream = File.Create(path);
             data.SaveTo(stream);
 
             if (programConfig.ReduceFileSize)
@@ -467,8 +463,7 @@ namespace FramesToMMSpriteResources
                 var position = positions[i];
                 int left = position?.X ?? 0;
                 int top = position?.Y ?? 0;
-                var bmp = sprite.Image;
-                IntVector2 size = new(bmp.Width, bmp.Height);
+                IntVector2 size = new(sprite.Width, sprite.Height);
                 var orig = sprite.OriginalSize;
                 double leftScaled = left;
                 double topScaled = top;
@@ -590,8 +585,8 @@ namespace FramesToMMSpriteResources
                 for (int i = 0; i < sprites.Count; i++)
                 {
                     var pos = positions[i];
-                    if (pos == null) continue;
                     var bmp = sprites[i].Image;
+                    if (pos == null || bmp == null) continue; // empty frames have nothing to draw
                     canvas.DrawBitmap(bmp, pos.Value.X, pos.Value.Y);
                 }
             }
@@ -627,7 +622,7 @@ namespace FramesToMMSpriteResources
             if (sprites.Count == 0)
                 return (new IntVector2(0, 0), new List<IntVector2?>());
 
-            int maxSpriteWidth = sprites.Max(s => s.Image.Width);
+            int maxSpriteWidth = sprites.Max(s => s.Width);
             if (widthLimit < maxSpriteWidth)
                 throw new InvalidOperationException("width_limit is smaller than the widest sprite.");
 
@@ -638,9 +633,12 @@ namespace FramesToMMSpriteResources
 
             for (int index = 0; index < sprites.Count; index++)
             {
-                var bmp = sprites[index].Image;
-                int spriteWidth = bmp.Width;
-                int spriteHeight = bmp.Height;
+                // Empty frames (everything trimmed) take no space on the sheet
+                if (sprites[index].IsEmpty)
+                    continue;
+
+                int spriteWidth = sprites[index].Width;
+                int spriteHeight = sprites[index].Height;
                 int projectedWidth = currentIndices.Count == 0 ? spriteWidth : currentWidth + gap + spriteWidth;
 
                 if (currentIndices.Count > 0 && projectedWidth > widthLimit)
@@ -663,7 +661,7 @@ namespace FramesToMMSpriteResources
             if (currentIndices.Count > 0)
                 rows.Add((currentIndices.ToList(), currentWidth, currentHeight));
 
-            int sheetWidth = rows.Max(r => r.width);
+            int sheetWidth = rows.Count == 0 ? 0 : rows.Max(r => r.width);
             int sheetHeight = 0;
             for (int rowIndex = 0; rowIndex < rows.Count; rowIndex++)
             {
@@ -676,7 +674,8 @@ namespace FramesToMMSpriteResources
                 sheetHeight += rows[rowIndex].height;
             }
 
-            var positions = Enumerable.Repeat<IntVector2?>(null, sprites.Count).ToList();
+            // Empty frames get a 0 x 0 rect at the origin
+            var positions = sprites.Select(sprite => sprite.IsEmpty ? new IntVector2(0, 0) : (IntVector2?)null).ToList();
             int yOffset = 0;
             for (int rowIndex = 0; rowIndex < rows.Count; rowIndex++)
             {
@@ -692,10 +691,10 @@ namespace FramesToMMSpriteResources
                 for (int itemIndex = 0; itemIndex < row.indices.Count; itemIndex++)
                 {
                     int spriteIndex = row.indices[itemIndex];
-                    var bmp = sprites[spriteIndex].Image;
-                    int yPos = yOffset + (row.height - bmp.Height);
+                    var sprite = sprites[spriteIndex];
+                    int yPos = yOffset + (row.height - sprite.Height);
                     positions[spriteIndex] = new IntVector2(xOffset, yPos);
-                    xOffset += bmp.Width;
+                    xOffset += sprite.Width;
                     if (itemIndex < row.indices.Count - 1)
                     {
                         xOffset += gap;
@@ -715,13 +714,14 @@ namespace FramesToMMSpriteResources
             if (sprites.Count == 0)
                 return (new IntVector2(0, 0), new List<IntVector2?>());
 
-            var widths = new int[sprites.Count];
-            for (int i = 0; i < sprites.Count; i++)
-                widths[i] = sprites[i].Image.Width;
+            // Empty frames take no space, they don't count for the possible widths
+            var widths = sprites.Where(sprite => !sprite.IsEmpty).Select(sprite => sprite.Width).ToArray();
+            if (widths.Length == 0)
+                return LayoutForWidth(sprites, 0);
 
             int maxWidth = widths.Max();
             int totalWidth = widths.Sum();
-            var candidateWidths = new HashSet<int> { maxWidth, totalWidth + gap * (sprites.Count - 1) };
+            var candidateWidths = new HashSet<int> { maxWidth, totalWidth + gap * (widths.Length - 1) };
 
             int prefix = 0;
             for (int i = 0; i < widths.Length; i++)
@@ -776,42 +776,60 @@ namespace FramesToMMSpriteResources
 
 
 
-        private static string[] GetOrderedSpritePaths(string animationPath, AnimationConfig animationConfig)
+        // The frames to generate with their frame configs.
+        // A frame is a png file of the animation, in the same order as the program lists them, and it uses the frame config with the same index.
+        private static (string[] paths, FrameConfig[] frameConfigs) GetSpriteFrames(string animationPath, AnimationConfig animationConfig)
         {
-            string[] paths;
+            string[] framePaths = Directory.GetFiles(animationPath, "*.png");
+            animationConfig.FrameCongfigs ??= [];
+            List<FrameConfig> frameConfigs = animationConfig.FrameCongfigs;
 
-            if (animationConfig.FrameCongfigs != null && animationConfig.FrameCongfigs.Count > 0)
+            // Configs left over from frames that don't exist anymore
+            if (frameConfigs.Count > framePaths.Length)
             {
-                var orderedPaths = animationConfig.FrameCongfigs
-                    .Where(frameConfig => !string.IsNullOrWhiteSpace(frameConfig.Name))
-                    .Select(frameConfig => Path.Combine(animationPath, $"{frameConfig.Name}.png"))
-                    .Where(File.Exists)
-                    .ToArray();
-
-                if (orderedPaths.Length > 0)
-                    paths = orderedPaths;
-                else
-                    paths = Directory.GetFiles(animationPath)
-                        .Where(p => string.Equals(Path.GetExtension(p), ".png", StringComparison.OrdinalIgnoreCase))
-                        .OrderBy(p => p, StringComparer.OrdinalIgnoreCase)
-                        .ToArray();
-            }
-            else
-            {
-                paths = Directory.GetFiles(animationPath)
-                    .Where(p => string.Equals(Path.GetExtension(p), ".png", StringComparison.OrdinalIgnoreCase))
-                    .OrderBy(p => p, StringComparer.OrdinalIgnoreCase)
-                    .ToArray();
+                frameConfigs.RemoveRange(framePaths.Length, frameConfigs.Count - framePaths.Length);
             }
 
-            if (animationConfig.Step > 1)
+            int step = Math.Max(1, animationConfig.Step);
+            var paths = new List<string>();
+            var configs = new List<FrameConfig>();
+            for (int index = 0; index < framePaths.Length; index += step)
             {
-                paths = paths
-                    .Where((_, index) => index % animationConfig.Step == 0)
-                    .ToArray();
+                paths.Add(framePaths[index]);
+                configs.Add(GetFrameConfigOrDefault(frameConfigs, index, framePaths[index]));
             }
 
-            return paths;
+            return (paths.ToArray(), configs.ToArray());
+        }
+
+        // A frame that appeared after the program last listed the frames gets the same config it would get there
+        private static FrameConfig GetFrameConfigOrDefault(List<FrameConfig> frameConfigs, int index, string framePath)
+        {
+            if (index < frameConfigs.Count)
+                return frameConfigs[index];
+
+            string name = Path.GetFileNameWithoutExtension(framePath);
+            if (frameConfigs.Count == 0)
+                return new FrameConfig(name);
+
+            var copy = (FrameConfig)frameConfigs[frameConfigs.Count - 1].Clone();
+            copy.Name = name;
+            return copy;
+        }
+
+        // Like SKBitmap.Decode, but always 4 bytes per pixel in BGRA order (grayscale or 16 bit pngs too), which the pixel helpers expect
+        private static SKBitmap? DecodeAsBgra8888(string path)
+        {
+            using var codec = SKCodec.Create(path);
+            if (codec == null)
+                return null;
+
+            var info = codec.Info;
+            if (info.AlphaType == SKAlphaType.Unpremul)
+                info.AlphaType = SKAlphaType.Premul;
+            info.ColorSpace = null;
+            info.ColorType = SKColorType.Bgra8888;
+            return SKBitmap.Decode(codec, info);
         }
 
 
@@ -873,10 +891,14 @@ namespace FramesToMMSpriteResources
             return resized;
         }
 
-        private static (SKBitmap cropped, IntVector2 offset) TrimColor(SKBitmap src, ProcessingConfig processingConfig, (byte r, byte g, byte b, byte a)? parsedBackgroundColor)
+        // cropped is null if the frame is nothing but background: then everything is trimmed and it becomes 0 x 0
+        private static (SKBitmap? cropped, IntVector2 offset) TrimColor(SKBitmap src, ProcessingConfig processingConfig, (byte r, byte g, byte b, byte a)? parsedBackgroundColor)
         {
   
             var (left, top, right, bottom) = ColorHelper.RectTrimColor(src, subjectConfig, parsedBackgroundColor, processingConfig);
+
+            if (right <= left || bottom <= top)
+                return (null, new IntVector2(left, top));
 
    
             if (!processingConfig.CropLeft) left = 0;

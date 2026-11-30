@@ -197,13 +197,6 @@
                             </DataTemplate>
                         </BreadcrumbBar.ItemTemplate>
                     </BreadcrumbBar>
-                    <TextBlock
-                        x:Name="ClickTipText"
-                        Grid.Column="1"
-                        Margin="0,0,20,0"
-                        VerticalAlignment="Center"
-                        Style="{StaticResource HelperTextStyle}"
-                        Text="Click on window content to load" />
                 </Grid>
 
 
@@ -710,6 +703,7 @@
                                 <Border
                                     x:Name="CanvasBorder"
                                     Margin="0,20,0,20"
+                                    Background="{ThemeResource AcrylicBackgroundFillColorBaseBrush}"
                                     BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
                                     BorderThickness="1">
                                     <local:FrameCoordinateEditor
@@ -1274,14 +1268,15 @@
             </Grid>
 
         </Grid>
-        <Border x:Name="InitialBorder" Background="{ThemeResource SolidBackgroundFillColorBaseBrush}">
-            <TextBlock
-                x:Name="InitialBorderText"
+        <!--  Covers everything while everything gets loaded (on start, or when a full reload is needed)  -->
+        <Border x:Name="LoadingBorder" Background="{ThemeResource SolidBackgroundFillColorBaseBrush}">
+            <StackPanel
                 HorizontalAlignment="Center"
                 VerticalAlignment="Center"
-                FontSize="26"
-                FontWeight="SemiBold"
-                Text="Click on window content to load" />
+                Spacing="16">
+                <TextBlock Style="{StaticResource SectionHeaderStyle}" Text="Loading..." />
+                <ProgressRing x:Name="LoadingProgressRing" IsActive="True" />
+            </StackPanel>
         </Border>
     </Grid>
 </Window>

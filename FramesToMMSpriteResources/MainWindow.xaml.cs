@@ -248,6 +248,9 @@ namespace FramesToMMSpriteResources
                     handledEventsToo: true);
             }
 
+            // Everything gets loaded right after the window shows up, behind the loading screen
+            MainRootGrid.Loaded += (_, _) => StartInitialLoad();
+
 
 #if PORTABLE
         RemoveProgramTipText.Visibility = Visibility.Visible;
@@ -263,75 +266,73 @@ namespace FramesToMMSpriteResources
 
         private void MainWindow_Activated(object sender, WindowActivatedEventArgs args)
         {
-            if (args.WindowActivationState == WindowActivationState.Deactivated)
-            {
-                if (!IsWindowActive) return;
-                
-                LoopTypeComboBox.IsDropDownOpen = false;
-                ProcessingCardControl.GetMipmapComboBox.IsDropDownOpen = false;
-                ProcessingCardControl.GetSamplingComboBox.IsDropDownOpen = false;
-                ProcessingOverwriteCardControl.GetMipmapComboBox.IsDropDownOpen = false;
-                ProcessingOverwriteCardControl.GetSamplingComboBox.IsDropDownOpen = false;
-                ClickTipText.Text = "Click on window content to load";
-                ClickTipText.Visibility = Visibility.Visible;
-               
- 
-
-                IsWindowActive = false;
-
-                ClearKeyboardState();
-                EnableAlignButtons(false);
-                FrameCoordinateEditorControl.UnloadAnimation();
-
-                cts?.Cancel();
-
-                SaveAllConfigs();
-                
-            }
+            // The reported state isn't always right, so the event is only used as a signal to check the real state
+            ScheduleActivationSync();
         }
 
         private void MainWindow_PointerPressed(object sender, PointerRoutedEventArgs e)
         {
-            ActivateProgram();
+            // A click inside the window means it's in the foreground: corrects the state if an activation event got lost
+            SyncActivationState();
         }
-   
+
+        void DeactivateProgram()
+        {
+            if (!IsWindowActive) return;
+
+            // Otherwise the text box would show the typed path while the previous one is loaded
+            ApplyPendingWorkingPathChange();
+
+            LoopTypeComboBox.IsDropDownOpen = false;
+            ProcessingCardControl.GetMipmapComboBox.IsDropDownOpen = false;
+            ProcessingCardControl.GetSamplingComboBox.IsDropDownOpen = false;
+            ProcessingOverwriteCardControl.GetMipmapComboBox.IsDropDownOpen = false;
+            ProcessingOverwriteCardControl.GetSamplingComboBox.IsDropDownOpen = false;
+
+            IsWindowActive = false;
+
+            ClearKeyboardState();
+            EnableAlignButtons(false);
+            FrameCoordinateEditorControl.UnloadAnimation();
+
+            cts?.Cancel();
+
+            SaveAllConfigs();
+        }
+
         void ActivateProgram()
         {
-            if (IsWindowActive) return;
+            if (IsWindowActive || !_isActivated || _isFullLoadInProgress) return;
 
+            AssetConfig? previousAssetConfig = ProgramConfig.AssetConfig;
             ProgramConfig = LoadProgramConfig();
 
             WorkingPathTextBox.TextChanged -= WorkingPathTextBox_TextChanged;
             WorkingPathTextBox.Text = ProgramConfig.WorkingPath;
             WorkingPathTextBox.TextChanged += WorkingPathTextBox_TextChanged;
 
-            if (_isActivated)
+            if (CanUpdateIncrementally(previousAssetConfig))
             {
-    
-                //ClickTipText.Text = "Loading...";
-                ReloadTreeViewAndConfigs();
+                // Only what changed on disk since the window got deactivated is reloaded
+                ProgramConfig.AssetConfig = previousAssetConfig;
+                UpdateIncrementallyOnActivation();
+            }
+            else if (IsShownHierarchyErrorStillValid())
+            {
+                // Nothing is loaded and nothing that matters changed: no need to reload
+                ClearPendingFsChanges();
             }
             else
             {
-         
-                //InitialBorderText.Text = "Loading...";
-                SetUpTreeViewAndConfigs();
-                InitialBorder.Visibility = Visibility.Collapsed;
-
-
-                CheckForUpdate();
-
-                if (TreeViewControl.SelectedNode != null)
-                {
-                    ScrollToSelectedNodeAsync();
-                }
-
-                _isActivated = true;
-
-
+                ReloadEverythingWithLoadingScreen();
             }
-            ClickTipText.Visibility = Visibility.Collapsed;
 
+            ApplyProgramConfigToUi();
+            MarkWindowActive();
+        }
+
+        void ApplyProgramConfigToUi()
+        {
             SyncWorkingPathHistoryFromConfig();
 
             ReduceFileSizeCheckBox.Click -= ReduceFileSizeCheckBox_Click;
@@ -342,12 +343,14 @@ namespace FramesToMMSpriteResources
             HintsToggle.IsOn = ProgramConfig.ShowHints;
             ToggleTips(HintsToggle.IsOn);
             HintsToggle.Toggled += HintsToggle_Toggled;
+        }
 
+        void MarkWindowActive()
+        {
             IsWindowActive = true;
             IsPanelChangeInProgress = false;
 
             SyncKeyboardState();
-
         }
 
         private void HintsToggle_Toggled(object sender, RoutedEventArgs e)
@@ -393,26 +396,85 @@ namespace FramesToMMSpriteResources
             _ = DispatcherQueue.TryEnqueue(async () =>
             {
                 SetInfoBar(InfoBarSeverity.Informational, "Saving", "The program will close soon");
+                SavePendingWorkingPathChangeWithoutLoading();
                 SaveAllConfigs();
+                StopFileSystemWatcher();
                 Close();
             });
         }
 
-        private async void WorkingPathTextBox_TextChanged(AutoSuggestBox sender, AutoSuggestBoxTextChangedEventArgs args)
+        private static readonly TimeSpan WORKING_PATH_TYPING_DELAY = TimeSpan.FromMilliseconds(350);
+        private Microsoft.UI.Dispatching.DispatcherQueueTimer? _workingPathTimer;
+
+        private void WorkingPathTextBox_TextChanged(AutoSuggestBox sender, AutoSuggestBoxTextChangedEventArgs args)
         {
-            if (ProgramConfig.WorkingPath == sender.Text) return;
-            
-            SaveAllConfigs();
-            ProgramConfig.WorkingPath = sender.Text;
-            AddWorkingPathToHistoryIfValid(sender.Text);
-            SyncWorkingPathHistoryFromConfig();
-            if (args.Reason == AutoSuggestionBoxTextChangeReason.UserInput && WorkingPathHistory.Count > 0)
+            if (ProgramConfig.WorkingPath == sender.Text)
             {
-                sender.IsSuggestionListOpen = true;
+                _workingPathTimer?.Stop();
+                return;
             }
+
+            if (args.Reason == AutoSuggestionBoxTextChangeReason.UserInput)
+            {
+                if (WorkingPathHistory.Count > 0)
+                {
+                    sender.IsSuggestionListOpen = true;
+                }
+
+                // While typing, it's only loaded once the typing pauses, not on every key press
+                if (_workingPathTimer == null)
+                {
+                    _workingPathTimer = DispatcherQueue.CreateTimer();
+                    _workingPathTimer.IsRepeating = false;
+                    _workingPathTimer.Interval = WORKING_PATH_TYPING_DELAY;
+                    _workingPathTimer.Tick += (_, _) => ApplyWorkingPathFromTextBox();
+                }
+                _workingPathTimer.Stop();
+                _workingPathTimer.Start();
+                return;
+            }
+
+            // Picked from the list or browsed: right away
+            ApplyWorkingPathFromTextBox();
+        }
+
+        void ApplyWorkingPathFromTextBox()
+        {
+            _workingPathTimer?.Stop();
+
+            string newPath = WorkingPathTextBox.Text;
+            if (ProgramConfig.WorkingPath == newPath) return;
+
+            SaveAllConfigs();
+            ProgramConfig.WorkingPath = newPath;
+            AddWorkingPathToHistoryIfValid(newPath);
+            SyncWorkingPathHistoryFromConfig();
             FrameCoordinateEditorControl.UnloadAnimation();
 
             ReloadTreeViewAndConfigs();
+        }
+
+        // A path that was typed but not loaded yet
+        void ApplyPendingWorkingPathChange()
+        {
+            if (_workingPathTimer?.IsRunning == true)
+            {
+                ApplyWorkingPathFromTextBox();
+            }
+        }
+
+        // When closing there's no need to load it, it only has to be saved for the next start
+        void SavePendingWorkingPathChangeWithoutLoading()
+        {
+            if (_workingPathTimer?.IsRunning != true) return;
+            _workingPathTimer.Stop();
+
+            string newPath = WorkingPathTextBox.Text;
+            if (ProgramConfig.WorkingPath == newPath) return;
+
+            SaveAllConfigs(); // what's loaded belongs to the previous path
+            ProgramConfig.WorkingPath = newPath;
+            AddWorkingPathToHistoryIfValid(newPath);
         }
 
         private void WorkingPathTextBox_SuggestionChosen(AutoSuggestBox sender, AutoSuggestBoxSuggestionChosenEventArgs args)
@@ -491,35 +553,44 @@ namespace FramesToMMSpriteResources
         void SaveAllConfigs()
         { 
             SaveProgramConfig();
-            if (!_isHierarchyError)
+            if (_isHierarchyError || ProgramConfig.AssetConfig?.SubjectConfigs == null)
+                return;
+
+            SaveJson(Path.Combine(WorkingPath, CONFIG_FILENAME), ProgramConfig.AssetConfig);
+            SaveJson(Path.Combine(WorkingPath, INTERFACE_CONFIG_FILENAME), ProgramConfig.AssetConfig.InterfaceConfig);
+
+            // Only what's loaded is saved. Folders that appeared on disk in the meantime have no config in memory yet.
+            foreach (var (subjectName, subjectConfig) in ProgramConfig.AssetConfig.SubjectConfigs)
             {
-                SaveJson(Path.Combine(WorkingPath, CONFIG_FILENAME), ProgramConfig.AssetConfig!);
-                SaveJson(Path.Combine(WorkingPath, INTERFACE_CONFIG_FILENAME), ProgramConfig.AssetConfig!.InterfaceConfig);
-                var subjectDirs = Directory.GetDirectories(WorkingPath);
-                foreach (var subjectDir in subjectDirs)
+                string subjectDir = Path.Combine(WorkingPath, subjectName);
+                if (Directory.Exists(subjectDir))
                 {
-                    string subjectName = Path.GetFileName(subjectDir);
-                    if (!subjectName.StartsWith(IGNORE_CHAR))
-                    {
-                        SaveJson(Path.Combine(subjectDir, CONFIG_FILENAME), ProgramConfig.AssetConfig!.SubjectConfigs![subjectName]);
-                        SaveJson(Path.Combine(subjectDir, INTERFACE_CONFIG_FILENAME), ProgramConfig.AssetConfig!.SubjectConfigs![subjectName].InterfaceConfig);
-
-                        var animationDirs = Directory.GetDirectories(subjectDir);
-                        foreach (var animationDir in animationDirs)
-                        {
-                            string animationName = Path.GetFileName(animationDir);
-
-                            if (!animationName.StartsWith(IGNORE_CHAR))
-                            {
-                                SaveJson(Path.Combine(animationDir, CONFIG_FILENAME), ProgramConfig.AssetConfig!.SubjectConfigs![subjectName].AnimationConfigs![animationName]);
-                                SaveJson(Path.Combine(animationDir, INTERFACE_CONFIG_FILENAME), ProgramConfig.AssetConfig!.SubjectConfigs![subjectName].AnimationConfigs![animationName].InterfaceConfig);
-
-                            }
-                        }
-                    }
-
+                    SaveSubjectConfigs(subjectDir, subjectConfig);
                 }
-            }             
+            }
+        }
+
+        void SaveSubjectConfigs(string subjectDir, SubjectConfig subjectConfig)
+        {
+            SaveJson(Path.Combine(subjectDir, CONFIG_FILENAME), subjectConfig);
+            SaveJson(Path.Combine(subjectDir, INTERFACE_CONFIG_FILENAME), subjectConfig.InterfaceConfig);
+            if (subjectConfig.AnimationConfigs == null)
+                return;
+
+            foreach (var (animationName, animationConfig) in subjectConfig.AnimationConfigs)
+            {
+                string animationDir = Path.Combine(subjectDir, animationName);
+                if (Directory.Exists(animationDir))
+                {
+                    SaveAnimationConfigs(animationDir, animationConfig);
+                }
+            }
+        }
+
+        void SaveAnimationConfigs(string animationDir, AnimationConfig animationConfig)
+        {
+            SaveJson(Path.Combine(animationDir, CONFIG_FILENAME), animationConfig);
+            SaveJson(Path.Combine(animationDir, INTERFACE_CONFIG_FILENAME), animationConfig.InterfaceConfig);
         }
 
         private void SaveJson(string filePath, object classToSave)
@@ -527,7 +598,10 @@ namespace FramesToMMSpriteResources
             try
             {
                 var bytes = JsonSerializer.SerializeToUtf8Bytes(classToSave, jsonOptions);
+                if (IsKnownJsonContent(filePath, bytes) && File.Exists(filePath))
+                    return; // nothing changed since it was last written or read
                 File.WriteAllBytes(filePath, bytes);
+                RememberJsonContent(filePath, bytes);
             }
             catch (Exception ex)
             {
@@ -542,8 +616,12 @@ namespace FramesToMMSpriteResources
             try
             {
                 if (!File.Exists(filePath))
+                {
+                    RememberJsonContent(filePath, Array.Empty<byte>());
                     return new T();
+                }
                 var bytes = File.ReadAllBytes(filePath);
+                RememberJsonContent(filePath, bytes);
                 if (bytes == null || bytes.Length == 0)
                     return new T();
 
@@ -596,6 +674,7 @@ namespace FramesToMMSpriteResources
         {
    
             _isHierarchyError = false;
+            ClearPendingFsChanges();
                               
             TreeViewControl.ItemInvoked -= TreeViewControl_ItemInvoked;
             TreeViewControl.ItemInvoked += TreeViewControl_ItemInvoked;
@@ -631,7 +710,9 @@ namespace FramesToMMSpriteResources
             }
             else
             {
+                StopFileSystemWatcher();
                 _isHierarchyError = true;
+                _shownHierarchyState = HierarchyState.Missing;
                 TreeViewPlaceHolderButton.Visibility = Visibility.Collapsed;
                 TreeViewPlaceHolderStackPanel.Visibility = Visibility.Visible;
                 TreeViewPlaceHolderText.Text = "Cannot display hierarchy";
@@ -645,7 +726,9 @@ namespace FramesToMMSpriteResources
 
             if (!Directory.Exists(WorkingPath))
             {
+                StopFileSystemWatcher();
                 _isHierarchyError = true;
+                _shownHierarchyState = HierarchyState.Missing;
                 
                 TreeViewPlaceHolderButton.Visibility = Visibility.Collapsed;
                 TreeViewPlaceHolderStackPanel.Visibility = Visibility.Visible;
@@ -655,9 +738,13 @@ namespace FramesToMMSpriteResources
                 return;
             }
 
+            // Also watches while the hierarchy is wrong / empty, so fixing it gets noticed
+            EnsureFileSystemWatcher();
+
             if (Directory.GetDirectories(WorkingPath).Length == 0)
             {
                 _isHierarchyError = true;
+                _shownHierarchyState = HierarchyState.Empty;
                 TreeViewPlaceHolderText.Text = "Empty working directory";
                 TreeViewPlaceHolderButton.Visibility = Visibility.Visible;
                 TreeViewPlaceHolderStackPanel.Visibility = Visibility.Visible;
@@ -665,10 +752,9 @@ namespace FramesToMMSpriteResources
                 return;
             }
   
-            var firstLevelFiles = Directory.GetFiles(WorkingPath);
-
             if (AreSubjectsCorrect())
             {
+                _shownHierarchyState = HierarchyState.Correct;
                 SetUpSubjectTreeViewAndConfigs();
                 TreeViewPlaceHolderStackPanel.Visibility = Visibility.Collapsed;
 
@@ -689,6 +775,7 @@ namespace FramesToMMSpriteResources
                 TreeViewPlaceHolderText.Text = "Cannot display hierarchy";
                 TreeViewPlaceHolderButton.Visibility = Visibility.Collapsed;
                 TreeViewPlaceHolderStackPanel.Visibility = Visibility.Visible;
+                _shownHierarchyState = HierarchyState.Wrong;
                 OpenSettingsAndHideGeneratePanelImmediately();
                 if (!string.IsNullOrWhiteSpace(ProgramConfig.WorkingPath))
                 {
@@ -723,153 +810,218 @@ namespace FramesToMMSpriteResources
             GeneratePathTextBox.TextChanged += GeneratePathTextBox_TextChanged;
             IsHdCheckBox.Click += ClickIsHdCheckBox;
 
-            var subjectDirs = Directory.GetDirectories(WorkingPath);
             _selectedTreeItems = [];
-            List<string> trimmedSelectedNodes = [];
 
-            foreach (var subjectDir in subjectDirs)
+            foreach (string subjectName in GetValidChildDirectoryNames(WorkingPath))
             {
-                string subjectName = Path.GetFileName(subjectDir);
-                if (!subjectName.StartsWith(IGNORE_CHAR))
-                {        
-                    SubjectConfig subjectConfig = LoadJson<SubjectConfig>(Path.Combine(subjectDir, CONFIG_FILENAME));
-                    subjectConfig.InterfaceConfig = LoadJson<SubjectInterfaceConfig>(Path.Combine(subjectDir, INTERFACE_CONFIG_FILENAME));
-                    subjectConfig.Processing ??= (ProcessingConfig)ProgramConfig.AssetConfig!.ProcessingDefault.Clone();
-
-                    var subjectTreeItem = new TreeItem(subjectName, ItemDepth.Subject);
-                    var subjectTreeViewNode = new TreeViewNode { Content = subjectTreeItem, IsExpanded = subjectConfig.InterfaceConfig.IsExpanded };
-
-                    var animationDirs = Directory.GetDirectories(subjectDir);
-                    int framesSum = 0;                 
-
-                    foreach (var animationDir in animationDirs)
-                    {
-                        string animationName = Path.GetFileName(animationDir);
-                        if (!animationName.StartsWith(IGNORE_CHAR))
-                        {
-                            AnimationConfig animationConfig = LoadJson<AnimationConfig>(Path.Combine(animationDir, CONFIG_FILENAME));
-                            animationConfig.InterfaceConfig = LoadJson<AnimationInterfaceConfig>(Path.Combine(animationDir, INTERFACE_CONFIG_FILENAME));
-
-                            TreeItem animationTreeItem;
-                            animationTreeItem = new(animationName, ItemDepth.Animation);
-
-                            var animationTreeViewNode = new TreeViewNode { Content = animationTreeItem, IsExpanded = animationConfig.InterfaceConfig.IsExpanded };
-
-                            int frameIndex = 0;
-
-                            animationConfig.FrameCongfigs ??= [];
-
-                            var frameFiles = Directory.GetFiles(animationDir, "*.png");
-                            foreach (var frameFile in frameFiles)
-                            {
-                                string fileName = Path.GetFileNameWithoutExtension(frameFile);
-                                if (frameIndex < animationConfig.FrameCongfigs.Count)
-                                {
-                                    animationConfig.FrameCongfigs[frameIndex].Name = fileName;
-                                }
-                                else
-                                {
-                                    if(animationConfig.FrameCongfigs.Count == 0)
-                                    {
-                                        animationConfig.FrameCongfigs.Add(new FrameConfig(fileName));
-                                    }
-                                    else
-                                    {
-                                        var frameConfigCopy = (FrameConfig)animationConfig.FrameCongfigs[animationConfig.FrameCongfigs.Count - 1].Clone();
-                                        frameConfigCopy.Name = fileName;
-                                        animationConfig.FrameCongfigs.Add(frameConfigCopy);
-                                    }
-                                    
-                                }
-
-                                string frameName = frameIndex.ToString("D4");
-                                TreeItem frameTreeItem = new(frameName, ItemDepth.Frame);
-                                var frameTreeViewNode = new TreeViewNode { Content = frameTreeItem };
-
-                                animationTreeViewNode.Children.Add(frameTreeViewNode);
-
-                                if (ProgramConfig.SelectedNodes != null &&
-                                    ProgramConfig.SelectedNodePath!.Count == 2 &&
-
-                                    ProgramConfig.SelectedNodePath[0] == subjectName &&
-                                    ProgramConfig.SelectedNodePath[1] == animationName &&
-                                    ProgramConfig.SelectedNodes.Contains(frameName))
-                                {
-                                    trimmedSelectedNodes.Add(frameName);
-
-                                    frameTreeItem.IsSelected = true;
-                                    _selectedTreeItems.Add(frameTreeItem);
-
-                                    if (ProgramConfig.SelectedNodes.Last() == frameName)
-                                    {
-                                        TreeViewControl.SelectedNode = frameTreeViewNode;
-                              
-                                    }
-                                }
-                                frameIndex++;
-                            }
-
-                            if (animationConfig.GetInterfaceConfig().GeneratedFrameCount == -1)
-                            {
-                                animationConfig.GetInterfaceConfig().GeneratedFrameCount = frameIndex;
-                            }
-
-                            if (animationConfig.GetInterfaceConfig().GeneratedFrameCount == frameIndex)
-                            {
-                                animationTreeItem.Count = frameIndex;
-                                animationTreeItem.CountText = frameIndex.ToString();
-
-                            }
-                            else
-                            {
-                                animationTreeItem.Count = frameIndex;
-                                animationTreeItem.CountText = /*$"{animationConfig.GeneratedFrameCount} → */frameIndex.ToString();
-                            }
-
-                            framesSum += frameIndex;
-                            subjectConfig.AnimationConfigs![animationName] = animationConfig;
-                            subjectTreeViewNode.Children.Add(animationTreeViewNode);
-
-                            if (ProgramConfig.SelectedNodes != null &&
-                                ProgramConfig.SelectedNodePath!.Count == 1 &&
-                                ProgramConfig.SelectedNodePath[0] == subjectName &&
-                                ProgramConfig.SelectedNodes.Contains(animationName))
-                            {
-                                trimmedSelectedNodes.Add(animationName);
-                                animationTreeItem.IsSelected = true;
-                                _selectedTreeItems.Add(animationTreeItem);
-
-                                if (ProgramConfig.SelectedNodes.Last() == animationName)
-                                {
-                                    TreeViewControl.SelectedNode = animationTreeViewNode;
-                                }
-                            }
-                        }                    
-                    }
-
-                    subjectTreeItem.Count = framesSum;
-                    subjectTreeItem.CountText = framesSum.ToString();
-
-                    ProgramConfig.AssetConfig!.SubjectConfigs![subjectName] = subjectConfig;
-
-                    TreeViewControl.RootNodes.Add(subjectTreeViewNode);
-                    if (ProgramConfig.SelectedNodePath != null &&
-                    ProgramConfig.SelectedNodes != null &&
-                    ProgramConfig.SelectedNodePath.Count == 0 &&
-                    ProgramConfig.SelectedNodes.Contains(subjectName))
-                    {
-                        trimmedSelectedNodes.Add(subjectName);
-                        subjectTreeItem.IsSelected = true;
-                        _selectedTreeItems.Add(subjectTreeItem);
-
-                        if (ProgramConfig.SelectedNodes.Last() == subjectName)
-                        {
-                            TreeViewControl.SelectedNode = subjectTreeViewNode;
-                        }
-                    }
-                }       
+                SubjectConfig subjectConfig = LoadSubjectConfigFromDisk(subjectName);
+                ProgramConfig.AssetConfig!.SubjectConfigs![subjectName] = subjectConfig;
+                TreeViewControl.RootNodes.Add(BuildSubjectNode(subjectName, subjectConfig));
             }
+
+            RestoreSelectionFromConfig();
+        }
+
+        // Names of the folders directly inside the given folder, without the ignored ones
+        static List<string> GetValidChildDirectoryNames(string path)
+        {
+            List<string> names = [];
+            foreach (string directory in Directory.GetDirectories(path))
+            {
+                string name = Path.GetFileName(directory);
+                if (!string.IsNullOrEmpty(name) && !name.StartsWith(IGNORE_CHAR))
+                {
+                    names.Add(name);
+                }
+            }
+            return names;
+        }
+
+        SubjectConfig LoadSubjectConfigFromDisk(string subjectName)
+        {
+            string subjectDir = Path.Combine(WorkingPath, subjectName);
+            SubjectConfig subjectConfig = LoadJson<SubjectConfig>(Path.Combine(subjectDir, CONFIG_FILENAME));
+            subjectConfig.InterfaceConfig = LoadJson<SubjectInterfaceConfig>(Path.Combine(subjectDir, INTERFACE_CONFIG_FILENAME));
+            subjectConfig.Processing ??= (ProcessingConfig)ProgramConfig.AssetConfig!.ProcessingDefault.Clone();
+            return subjectConfig;
+        }
+
+        AnimationConfig LoadAnimationConfigFromDisk(string subjectName, string animationName)
+        {
+            string animationDir = Path.Combine(WorkingPath, subjectName, animationName);
+            AnimationConfig animationConfig = LoadJson<AnimationConfig>(Path.Combine(animationDir, CONFIG_FILENAME));
+            animationConfig.InterfaceConfig = LoadJson<AnimationInterfaceConfig>(Path.Combine(animationDir, INTERFACE_CONFIG_FILENAME));
+            return animationConfig;
+        }
+
+        // Builds a subject node with all of its animations and frames.
+        // Animation configs that are already in memory are kept, the missing ones are loaded from disk.
+        TreeViewNode BuildSubjectNode(string subjectName, SubjectConfig subjectConfig)
+        {
+            var subjectTreeItem = new TreeItem(subjectName, ItemDepth.Subject);
+            var subjectTreeViewNode = new TreeViewNode { Content = subjectTreeItem, IsExpanded = subjectConfig.InterfaceConfig.IsExpanded };
+
+            subjectConfig.AnimationConfigs ??= [];
+            List<string> animationNames = GetValidChildDirectoryNames(Path.Combine(WorkingPath, subjectName));
+            foreach (string animationName in animationNames)
+            {
+                if (!subjectConfig.AnimationConfigs.TryGetValue(animationName, out AnimationConfig? animationConfig))
+                {
+                    animationConfig = LoadAnimationConfigFromDisk(subjectName, animationName);
+                    subjectConfig.AnimationConfigs[animationName] = animationConfig;
+                }
+                subjectTreeViewNode.Children.Add(BuildAnimationNode(subjectName, animationName, animationConfig));
+            }
+            PruneMissing(subjectConfig.AnimationConfigs, animationNames);
+
+            UpdateSubjectCount(subjectTreeViewNode);
+            return subjectTreeViewNode;
+        }
+
+        TreeViewNode BuildAnimationNode(string subjectName, string animationName, AnimationConfig animationConfig)
+        {
+            var animationTreeItem = new TreeItem(animationName, ItemDepth.Animation);
+            var animationTreeViewNode = new TreeViewNode { Content = animationTreeItem, IsExpanded = animationConfig.InterfaceConfig.IsExpanded };
+            SyncFrames(subjectName, animationName, animationConfig, animationTreeViewNode);
+            return animationTreeViewNode;
+        }
+
+        // Matches the frame configs and the frame nodes of an animation to the png files in its folder.
+        // Returns true if the list of frames changed.
+        bool SyncFrames(string subjectName, string animationName, AnimationConfig animationConfig, TreeViewNode animationTreeViewNode)
+        {
+            var animationTreeItem = (TreeItem)animationTreeViewNode.Content;
+            animationConfig.FrameCongfigs ??= [];
+
+            List<string> previousFrameNames = animationConfig.FrameCongfigs
+                .Take(animationTreeViewNode.Children.Count)
+                .Select(frameConfig => frameConfig.Name)
+                .ToList();
+            List<string> frameNames = [];
+
+            string animationDir = Path.Combine(WorkingPath, subjectName, animationName);
+            int frameIndex = 0;
+            foreach (string frameFile in Directory.GetFiles(animationDir, "*.png"))
+            {
+                string fileName = Path.GetFileNameWithoutExtension(frameFile);
+                frameNames.Add(fileName);
+
+                if (frameIndex < animationConfig.FrameCongfigs.Count)
+                {
+                    animationConfig.FrameCongfigs[frameIndex].Name = fileName;
+                }
+                else if (animationConfig.FrameCongfigs.Count == 0)
+                {
+                    animationConfig.FrameCongfigs.Add(new FrameConfig(fileName));
+                }
+                else
+                {
+                    var frameConfigCopy = (FrameConfig)animationConfig.FrameCongfigs[animationConfig.FrameCongfigs.Count - 1].Clone();
+                    frameConfigCopy.Name = fileName;
+                    animationConfig.FrameCongfigs.Add(frameConfigCopy);
+                }
+                frameIndex++;
+            }
+
+            if (animationConfig.GetInterfaceConfig().GeneratedFrameCount == -1)
+            {
+                animationConfig.GetInterfaceConfig().GeneratedFrameCount = frameIndex;
+            }
+
+            animationTreeItem.Count = frameIndex;
+            animationTreeItem.CountText = /*$"{animationConfig.GeneratedFrameCount} → */frameIndex.ToString();
+
+            // Frame nodes are named by their index, so only the end of the list changes
+            IList<TreeViewNode> frameNodes = animationTreeViewNode.Children;
+            while (frameNodes.Count > frameIndex)
+            {
+                frameNodes.RemoveAt(frameNodes.Count - 1);
+            }
+            for (int i = frameNodes.Count; i < frameIndex; i++)
+            {
+                frameNodes.Add(new TreeViewNode { Content = new TreeItem(i.ToString("D4"), ItemDepth.Frame) });
+            }
+
+            return !previousFrameNames.SequenceEqual(frameNames);
+        }
+
+        static void UpdateSubjectCount(TreeViewNode subjectTreeViewNode)
+        {
+            int framesSum = 0;
+            foreach (TreeViewNode animationTreeViewNode in subjectTreeViewNode.Children)
+            {
+                framesSum += ((TreeItem)animationTreeViewNode.Content).Count;
+            }
+            var subjectTreeItem = (TreeItem)subjectTreeViewNode.Content;
+            subjectTreeItem.Count = framesSum;
+            subjectTreeItem.CountText = framesSum.ToString();
+        }
+
+        static void PruneMissing<T>(Dictionary<string, T> dictionary, List<string> existingNames)
+        {
+            var existing = new HashSet<string>(existingNames);
+            foreach (string key in dictionary.Keys.Where(key => !existing.Contains(key)).ToList())
+            {
+                dictionary.Remove(key);
+            }
+        }
+
+        static TreeViewNode? FindChild(IList<TreeViewNode> children, string name)
+        {
+            foreach (TreeViewNode child in children)
+            {
+                if (((TreeItem)child.Content).Text == name)
+                    return child;
+            }
+            return null;
+        }
+
+        IList<TreeViewNode>? FindChildrenByPath(List<string> path)
+        {
+            IList<TreeViewNode> children = TreeViewControl.RootNodes;
+            foreach (string name in path)
+            {
+                TreeViewNode? node = FindChild(children, name);
+                if (node == null)
+                    return null;
+                children = node.Children;
+            }
+            return children;
+        }
+
+        // Marks the nodes in ProgramConfig.SelectedNodePath / SelectedNodes as selected and drops the ones that don't exist anymore.
+        // Returns the node that became the TreeView's selected node (null if nothing is selected).
+        TreeViewNode? RestoreSelectionFromConfig()
+        {
+            ClearAllTreeItemSelections();
+
+            List<string> selectedNames = ProgramConfig.SelectedNodes ?? [];
+            IList<TreeViewNode>? siblings = FindChildrenByPath(ProgramConfig.SelectedNodePath ?? []);
+
+            List<string> trimmedSelectedNodes = [];
+            TreeViewNode? primaryNode = null;
+            if (siblings != null)
+            {
+                foreach (string name in selectedNames)
+                {
+                    TreeViewNode? node = FindChild(siblings, name);
+                    if (node == null || trimmedSelectedNodes.Contains(name))
+                        continue;
+
+                    trimmedSelectedNodes.Add(name);
+                    var treeItem = (TreeItem)node.Content;
+                    treeItem.IsSelected = true;
+                    _selectedTreeItems.Add(treeItem);
+                    primaryNode = node; // the last one is the primary selection
+                }
+            }
+
             ProgramConfig.SelectedNodes = trimmedSelectedNodes;
+            if (TreeViewControl.SelectedNode != primaryNode)
+            {
+                TreeViewControl.SelectedNode = primaryNode;
+            }
+            return primaryNode;
         }
 
         void UpdateBreadcrumb(params string[] items)
@@ -1007,30 +1159,28 @@ namespace FramesToMMSpriteResources
             return AreSubjectsCorrect(WorkingPath);
         }
 
+        // The hierarchy is right if the deepest folder is exactly 2 levels deep (subject / animation).
+        // Only looks 3 levels deep, anything deeper is wrong anyway (a big wrong folder used to be walked completely).
         private static bool AreSubjectsCorrect(string workingPath)
         {
             try
             {
-                if(GetMaxSubdirectoryDepth(workingPath) == 2)
+                bool hasAnimation = false;
+                foreach (string subjectDir in Directory.EnumerateDirectories(workingPath))
                 {
-                    return true;
+                    foreach (string animationDir in Directory.EnumerateDirectories(subjectDir))
+                    {
+                        if (Directory.EnumerateDirectories(animationDir).Any())
+                            return false;
+                        hasAnimation = true;
+                    }
                 }
-
-                return false;
+                return hasAnimation;
             }
             catch
             {
                 return false;
             }
-        }
-
-        static int GetMaxSubdirectoryDepth(string path, int currentDepth = 0)
-        {       
-            var subdirectories = Directory.GetDirectories(path);
-            if (subdirectories.Length == 0)
-                return currentDepth;
-
-            return subdirectories.Max(subDir => GetMaxSubdirectoryDepth(subDir, currentDepth + 1));
         }
 
         private void TreeViewControl_ItemInvoked(TreeView sender, TreeViewItemInvokedEventArgs args)
@@ -1211,7 +1361,9 @@ namespace FramesToMMSpriteResources
             }
 
             ProgramConfig.SelectedNodePath = newSelectedNodePath;
-            ProgramConfig.SelectedNodes!.Remove(selectedNode.Text);
+            // Nothing was selected (for example Settings was open) and Ctrl was held, so the list wasn't recreated above
+            ProgramConfig.SelectedNodes ??= [];
+            ProgramConfig.SelectedNodes.Remove(selectedNode.Text);
             ProgramConfig.SelectedNodes.Add(selectedNode.Text);
             RemoveMovementButton.IsEnabled = ProgramConfig.SelectedNodes.Count > 1;
             selectedNode.IsSelected = true;
@@ -1600,6 +1752,55 @@ namespace FramesToMMSpriteResources
             }
         }
 
+        // Runs on a background thread
+        static SpriteFrame LoadPreviewSpriteFrame(string framePath, SubjectConfig subjectConfig, ProcessingConfig processingConfig, SKColor backgroundSKColor, CancellationToken ct)
+        {
+            ct.ThrowIfCancellationRequested();
+
+            SKBitmap? skb;
+            using (var stream = File.OpenRead(framePath))
+            using (var codec = SKCodec.Create(stream))
+            {
+                if (codec == null)
+                    throw new Exception($"Failed to decode image: {framePath}");
+
+                // Always 4 bytes per pixel in BGRA order (grayscale or 16 bit pngs too), which the pixel helpers expect
+                var desiredInfo = new SKImageInfo(
+                    width: codec.Info.Width,
+                    height: codec.Info.Height,
+                    colorType: SKColorType.Bgra8888,
+                    alphaType: SKAlphaType.Unpremul
+                );
+                skb = SKBitmap.Decode(codec, desiredInfo);
+            }
+            if (skb == null)
+                throw new Exception($"Failed to decode image: {framePath}");
+
+            IntVector2 originalSize = new(skb.Width, skb.Height);
+
+            if (backgroundSKColor.Alpha != 0 && processingConfig.RemoveBackground)
+                ColorHelper.RemoveColorWithThresholdInPlace(skb, backgroundSKColor.Red, backgroundSKColor.Green, backgroundSKColor.Blue, backgroundSKColor.Alpha, processingConfig.ColorThreshold);
+
+            var (left, top, right, bottom) = ColorHelper.RectTrimColor(skb, subjectConfig, (backgroundSKColor.Red, backgroundSKColor.Green, backgroundSKColor.Blue, backgroundSKColor.Alpha), processingConfig);
+            SKRectI rect = new(left, top, right, bottom);
+
+            bool isSame = (left == 0 && top == 0 && right == skb.Width && bottom == skb.Height);
+            if ((processingConfig.CropLeft || processingConfig.CropTop || processingConfig.CropRight || processingConfig.CropBottom || processingConfig.RemoveBackground || backgroundSKColor.Alpha == 0) && !isSame)
+            {
+                if (right <= left || bottom <= top)
+                {
+                    // nothing but background: everything is trimmed, nothing is drawn
+                    skb.Dispose();
+                    return new SpriteFrame(null, rect, originalSize);
+                }
+
+                var cropped = ColorHelper.CropBitmap(skb, left, top, right - left, bottom - top);
+                skb.Dispose(); // only the cropped copy is kept
+                return new SpriteFrame(cropped, rect, originalSize);
+            }
+            return new SpriteFrame(skb, rect, originalSize);
+        }
+
         async Task LoadCoordinateEditorAsync(string subjectName, string animationName, SubjectConfig subjectConfig, string frameName, int selectedIndex, FrameConfig frameConfig, int frameCount, CancellationToken ct)
         {
 
@@ -1610,75 +1811,48 @@ namespace FramesToMMSpriteResources
             {
                 IsLoadingFrames = true;
 
-                List<SpriteFrame> tempAnimationSpriteFrames = new([]);
+                ProcessingConfig processingConfig = animationConfig.ProcessingOverwrite ?? subjectConfig.Processing!;
 
-                ProcessingConfig processingConfig;
-                if(animationConfig.ProcessingOverwrite != null)
-                {
-                    processingConfig = animationConfig.ProcessingOverwrite;
-                }
-                else
-                {
-                    processingConfig = subjectConfig.Processing;
-                }
-
-                ColorHelper.TryParse(processingConfig!.BackgroundColor, out byte a, out byte r, out byte g, out byte b);
+                ColorHelper.TryParse(processingConfig.BackgroundColor, out byte a, out byte r, out byte g, out byte b);
                 SKColor backgroundSKColor = new(r, g, b, a);
-          
-                for (int i = 0; i < frameCount; i++)         
+
+                // The paths are read here, the frames are decoded and processed in parallel
+                string[] framePaths = new string[frameCount];
+                for (int i = 0; i < frameCount; i++)
                 {
-                    FrameConfig frameConfigInLoop = animationConfig.FrameCongfigs[i];
+                    framePaths[i] = Path.Combine(animationPath, $"{animationConfig.FrameCongfigs[i].Name}.png");
+                }
 
-                    string framePath = Path.Combine(animationPath, $"{frameConfigInLoop.Name}.png");
-
-                    SpriteFrame spriteFrame = await Task.Run(() =>
+                var loadedFrames = new SpriteFrame?[frameCount];
+                try
+                {
+                    await Task.Run(() =>
                     {
-                        ct.ThrowIfCancellationRequested();
-
-                        using var stream = File.OpenRead(framePath);
-                        using var codec = SKCodec.Create(stream);
-                
-                        var desiredInfo = new SKImageInfo(
-                            width: codec.Info.Width,
-                            height: codec.Info.Height,
-                            colorType: codec.Info.ColorType,
-                            alphaType: SKAlphaType.Unpremul
-                        );
-                
-                        var skb = SKBitmap.Decode(codec, desiredInfo);
-
-                        IntVector2 originalSize = new(skb.Width, skb.Height);
-
-                        if (backgroundSKColor.Alpha != 0 && processingConfig.RemoveBackground)
-                            ColorHelper.RemoveColorWithThresholdInPlace(skb, backgroundSKColor.Red, backgroundSKColor.Green, backgroundSKColor.Blue, backgroundSKColor.Alpha, processingConfig.ColorThreshold);
-
-                        var (left, top, right, bottom) = ColorHelper.RectTrimColor(skb, subjectConfig, (backgroundSKColor.Red, backgroundSKColor.Green, backgroundSKColor.Blue, backgroundSKColor.Alpha), processingConfig);
-                        SKRectI rect = new(left, top, right, bottom);
-
-                        bool isSame = (left == 0 && top == 0 && right == skb.Width && bottom == skb.Height);
-                        if ((processingConfig.CropLeft || processingConfig.CropTop || processingConfig.CropRight || processingConfig.CropBottom || processingConfig.RemoveBackground || backgroundSKColor.Alpha == 0) && !isSame)
-                        {                  
-                            var width = right - left;
-                            var height = bottom - top;
-                            var cropped = new SKBitmap(new SKImageInfo(width, height, skb.ColorType, skb.AlphaType));
-                            using (var canvas = new SKCanvas(cropped))
-                            {
-                                canvas.Clear(SKColors.Transparent);
-                                var sourceRect = new SKRect(left, top, left + width, top + height);
-                                var destRect = new SKRect(0, 0, width, height);
-                                canvas.DrawBitmap(skb, sourceRect, destRect);
-                            }              
-                            return new SpriteFrame(cropped, rect, originalSize);
-                        }
-                        return new SpriteFrame(skb, rect, originalSize);
-
+                        var parallelOptions = new ParallelOptions
+                        {
+                            CancellationToken = ct,
+                            MaxDegreeOfParallelism = Environment.ProcessorCount
+                        };
+                        Parallel.For(0, frameCount, parallelOptions, i =>
+                        {
+                            loadedFrames[i] = LoadPreviewSpriteFrame(framePaths[i], subjectConfig, processingConfig, backgroundSKColor, ct);
+                        });
                     }, ct);
+                }
+                catch
+                {
+                    // cancelled or failed: the frames that got loaded are not used
+                    foreach (SpriteFrame? loadedFrame in loadedFrames)
+                    {
+                        loadedFrame?.WriteableBitmap?.Dispose();
+                    }
+                    throw;
+                }
 
-                    if (spriteFrame == null)
-                        throw new Exception($"Failed to decode image: {framePath}");
-
-                    tempAnimationSpriteFrames.Add(spriteFrame);
-                    ct.ThrowIfCancellationRequested();
+                List<SpriteFrame> tempAnimationSpriteFrames = new(frameCount);
+                foreach (SpriteFrame? loadedFrame in loadedFrames)
+                {
+                    tempAnimationSpriteFrames.Add(loadedFrame!);
                 }
 
 
@@ -1784,10 +1958,8 @@ namespace FramesToMMSpriteResources
                     }
                 }
             }
-            if ((TreeViewControl.SelectedNode.Content as TreeItem)!.Text != "000")
-            {
-                RefreshOffsetFieldVisually();
-            }
+            // The shown frame's offset may have changed (refreshing it doesn't change anything)
+            RefreshOffsetFieldVisually();
             FrameCoordinateEditorControl.UpdateVisuals();
         }
 
@@ -1878,7 +2050,21 @@ namespace FramesToMMSpriteResources
                 }
                 else
                 {
-                    var rect = FrameCoordinateEditorControl.PreviewSpriteFrames[i].CroppedRect;
+                    var spriteFrame = FrameCoordinateEditorControl.PreviewSpriteFrames[i];
+                    var rect = spriteFrame.CroppedRect;
+
+                    if (rect.Width <= 0 || rect.Height <= 0)
+                    {
+                        // An empty frame (everything trimmed) was cropped to its middle:
+                        // every button centers it on its raw sprite
+                        if (animationInterfaceConfig.AlignOnXAxis)
+                            x = -(spriteFrame.OriginalSize.X / 2);
+                        if (animationInterfaceConfig.AlignOnYAxis)
+                            y = spriteFrame.OriginalSize.Y / 2;
+
+                        frameConfigs[i].Offset = new(x, y);
+                        continue;
+                    }
 
                     if (animationInterfaceConfig.AlignOnXAxis)
                     {
@@ -2734,8 +2920,18 @@ namespace FramesToMMSpriteResources
             WinRT.Interop.InitializeWithWindow.Initialize(folderPicker, hwnd);
 
             _isWindowActive = false;
-            var folder = await folderPicker.PickSingleFolderAsync();
-            _isWindowActive = true;
+            _isSystemDialogOpen = true;
+            Windows.Storage.StorageFolder? folder;
+            try
+            {
+                folder = await folderPicker.PickSingleFolderAsync();
+            }
+            finally
+            {
+                _isSystemDialogOpen = false;
+                _isWindowActive = true;
+            }
+            ScheduleActivationSync(); // the program might have lost the focus in the meantime
             if (folder != null)
             {
                 WorkingPathTextBox.Text = folder.Path;
@@ -2750,8 +2946,18 @@ namespace FramesToMMSpriteResources
             var hwnd = WinRT.Interop.WindowNative.GetWindowHandle(this);
             WinRT.Interop.InitializeWithWindow.Initialize(folderPicker, hwnd);
             _isWindowActive = false;
-            var folder = await folderPicker.PickSingleFolderAsync();
-            _isWindowActive = true;
+            _isSystemDialogOpen = true;
+            Windows.Storage.StorageFolder? folder;
+            try
+            {
+                folder = await folderPicker.PickSingleFolderAsync();
+            }
+            finally
+            {
+                _isSystemDialogOpen = false;
+                _isWindowActive = true;
+            }
+            ScheduleActivationSync(); // the program might have lost the focus in the meantime
             if (folder != null)
             {
                 GeneratePathTextBox.Text = folder.Path;
@@ -3042,24 +3248,33 @@ namespace FramesToMMSpriteResources
 
         async void CheckForUpdate()
         {
-            var now = DateTime.UtcNow;
-
-            if (!ProgramConfig.LastUpdateCheck.HasValue || ProgramConfig.LastUpdateCheck.Value.Date != now.Date)
+            // The update check must never break the program
+            try
             {
-                string? latest = await UpdateChecker.GetLatestVersionAsync();
-                if (latest != null)
+                var now = DateTime.UtcNow;
+
+                if (!ProgramConfig.LastUpdateCheck.HasValue || ProgramConfig.LastUpdateCheck.Value.Date != now.Date)
                 {
-                    ProgramConfig.LatestVersion = latest;
+                    string? latest = await UpdateChecker.GetLatestVersionAsync();
+                    if (latest != null)
+                    {
+                        // Only a successful check counts, otherwise it's tried again on the next start.
+                        // ProgramConfig is read again after the await: it gets reloaded on activation, so it's saved right away.
+                        ProgramConfig.LatestVersion = latest;
+                        ProgramConfig.LastUpdateCheck = now;
+                        SaveProgramConfig();
+                    }
                 }
-            }     
 
-            if (ProgramConfig.LatestVersion != null && IsNewer(ProgramConfig.LatestVersion, appVersion))
-            {       
-                UpdateBadge.Visibility = Visibility.Visible;
-                UpdateInfoBar.IsOpen = true;              
+                if (ProgramConfig.LatestVersion != null && IsNewer(ProgramConfig.LatestVersion, appVersion))
+                {
+                    UpdateBadge.Visibility = Visibility.Visible;
+                    UpdateInfoBar.IsOpen = true;
+                }
             }
-
-            ProgramConfig.LastUpdateCheck = now;
+            catch (Exception)
+            {
+            }
         }
 
 
@@ -3097,12 +3312,22 @@ namespace FramesToMMSpriteResources
 
         public static bool IsNewer(string latest, string current)
         {
-            latest = latest.TrimStart('v');
+            // A version that can't be read (for example "unknown") is never newer
+            return TryParseVersion(latest, out Version? latestVersion)
+                && TryParseVersion(current, out Version? currentVersion)
+                && latestVersion > currentVersion;
+        }
 
-            Version latestVersion = new(latest);
-            Version currentVersion = new(current);
-
-            return latestVersion > currentVersion;
+        // Accepts tags like "v2.1.0", "2.1.0-beta" or "2.1.0+build" (read as 2.1.0)
+        static bool TryParseVersion(string text, [NotNullWhen(true)] out Version? version)
+        {
+            string trimmed = text.Trim().TrimStart('v', 'V');
+            int suffixIndex = trimmed.IndexOfAny(new[] { '-', '+', ' ' });
+            if (suffixIndex >= 0)
+            {
+                trimmed = trimmed.Substring(0, suffixIndex);
+            }
+            return Version.TryParse(trimmed, out version);
         }
 
         void CheckIfAlsoKnownAsHeaderNeeded()

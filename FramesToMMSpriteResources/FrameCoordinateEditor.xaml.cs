@@ -4,6 +4,7 @@ using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Controls.Primitives;
 using Microsoft.UI.Xaml.Input;
+using Microsoft.UI.Xaml.Media;
 using Microsoft.UI.Xaml.Media.Imaging;
 using SkiaSharp;
 using SkiaSharp.Views.Windows;
@@ -32,7 +33,8 @@ public sealed partial class FrameCoordinateEditor : UserControl
     private const float MaxZoom = 18.0f;
     private int _selectedFrame;
     private bool _isUpdatingZoomControls;
-    private readonly DispatcherTimer _previewTimer = new();
+    private bool _isPreviewPlaying;
+    private TimeSpan? _previewStartTime;
     public List<SpriteFrame> PreviewSpriteFrames = [];
     private int _previewFrameIndex;
     private long _lastPreviewStep = -1;
@@ -96,6 +98,7 @@ public sealed partial class FrameCoordinateEditor : UserControl
     public FrameCoordinateEditor()
     {
         InitializeComponent();
+        SetUpResizeHiding();
         _previousFramePaint.ColorFilter = SKColorFilter.CreateColorMatrix([
             0.2126f, 0.7152f, 0.0722f, 0, 0,
             0.2126f, 0.7152f, 0.0722f, 0, 0,
@@ -104,9 +107,6 @@ public sealed partial class FrameCoordinateEditor : UserControl
         ]);
         SetCheckeredColors();
   
-        _previewTimer.Interval = TimeSpan.FromSeconds(1.0 / 60.0);
-        _previewTimer.Tick -= PreviewTimer_Tick;
-        _previewTimer.Tick += PreviewTimer_Tick;
         _nudgeHoldTimer.Interval = TimeSpan.FromSeconds(1.0 / 60.0);
         _nudgeHoldTimer.Tick -= NudgeHoldTimer_Tick;
         _nudgeHoldTimer.Tick += NudgeHoldTimer_Tick;
@@ -236,6 +236,7 @@ public sealed partial class FrameCoordinateEditor : UserControl
         _previewFrameIndex = 0;
         _lastPreviewStep = -1;
         _previewStopwatch.Restart();
+        _previewStartTime = null;
         _subjectConfig = subjectConfig;
         _animationConfigName = animationConfigName;
 
@@ -253,7 +254,7 @@ public sealed partial class FrameCoordinateEditor : UserControl
             ToNumberBox.PlaceholderText = maxFrames.ToString();
             ToNumberBox.Maximum = maxFrames;
             FromNumberBox.Maximum = maxFrames;
-            _previewTimer.Start();
+            StartPreviewPlayback();
 
             ShowPreviousToggleSwitch.IsOn = MainWindow.ProgramConfig.ShowPreviousFrameBehind;
             ZoomNumberBox.Text = (GetSubjectInterfaceConfig().EditorCanvas.Zoom * 100).ToString();
@@ -321,7 +322,7 @@ public sealed partial class FrameCoordinateEditor : UserControl
         }
         else
         {
-            _previewTimer.Stop();
+            StopPreviewPlayback();
             _previewStopwatch.Stop();
         }
 
@@ -710,6 +711,7 @@ public sealed partial class FrameCoordinateEditor : UserControl
         _previewResizeStartWidth = AnimationPreviewHostBorder.ActualWidth;
         _previewResizeStartHeight = AnimationPreviewHostBorder.ActualHeight;
         handle.CapturePointer(e.Pointer);
+        _previewResizeHider.BeginResize();
         e.Handled = true;
     }
 
@@ -738,7 +740,6 @@ public sealed partial class FrameCoordinateEditor : UserControl
         GetSubjectInterfaceConfig().PreviewSize = new((float)width, (float)height);
         AnimationPreviewHostBorder.Width = width;
         AnimationPreviewHostBorder.Height = height;
-        UpdateAnimationPreviewFrame();
         e.Handled = true;
     }
 
@@ -751,6 +752,7 @@ public sealed partial class FrameCoordinateEditor : UserControl
 
         _previewResizeDirection = ResizeDirection.None;
         ProtectedCursor = null;
+        _previewResizeHider.EndResize();
         e.Handled = true;
     }
 
@@ -804,11 +806,29 @@ public sealed partial class FrameCoordinateEditor : UserControl
         return getCurrentAnimationInterfaceConfig().Range.To;
     }
 
+    // Runs right before every frame the screen shows, so the preview advances in step with the display
+    // (a DispatcherTimer ticks unevenly, about every 15 ms, which made frames stay on screen for uneven times)
+    private void StartPreviewPlayback()
+    {
+        if (_isPreviewPlaying)
+            return;
+        _isPreviewPlaying = true;
+        CompositionTarget.Rendering += PreviewTimer_Tick;
+    }
+
+    private void StopPreviewPlayback()
+    {
+        if (!_isPreviewPlaying)
+            return;
+        _isPreviewPlaying = false;
+        CompositionTarget.Rendering -= PreviewTimer_Tick;
+    }
+
     private void PreviewTimer_Tick(object? sender, object e)
     {
         if (PreviewSpriteFrames.Count == 0)
         {
-            _previewTimer.Stop();
+            StopPreviewPlayback();
             _previewStopwatch.Stop();
             return;
         }
@@ -820,7 +840,16 @@ public sealed partial class FrameCoordinateEditor : UserControl
         }
 
         int delayInTicks = Math.Max(1, getCurrentAnimationConfig().Delay);
-        long previewStep = (long)(_previewStopwatch.Elapsed.TotalSeconds * 60.0 / delayInTicks);
+        TimeSpan elapsed = _previewStopwatch.Elapsed;
+        if (e is RenderingEventArgs renderingArgs)
+        {
+            // The time the frame is going to be shown at: evenly spaced, unlike the moment this code runs
+            _previewStartTime ??= renderingArgs.RenderingTime;
+            elapsed = renderingArgs.RenderingTime - _previewStartTime.Value;
+        }
+
+        // + 0.5: the steps change between two frames of the display, not right on one (where tiny timing differences would make it skip or repeat)
+        long previewStep = (long)Math.Floor(elapsed.TotalSeconds * 60.0 / delayInTicks + 0.5);
         if (previewStep == _lastPreviewStep)
         {
             return;
@@ -872,7 +901,6 @@ public sealed partial class FrameCoordinateEditor : UserControl
             return;
         }
 
-        ColorHelper.TryParse(_subjectConfig.Processing!.BackgroundColor, out byte a, out byte r, out byte g, out byte b);
 
         if (MainWindow.ProgramConfig.ShowPreviousFrameBehind)
         {
@@ -998,8 +1026,15 @@ public sealed partial class FrameCoordinateEditor : UserControl
         float y = axisY - (offset.Y * zoom);
         SKRect destRect = new(x, y, x + width, y + height);
 
+        // Everything got trimmed: only the frame's outline gets drawn (by the caller)
+        SKBitmap? bitmap = PreviewSpriteFrames[spriteFrameIndex].WriteableBitmap;
+        if (bitmap == null)
+        {
+            return destRect;
+        }
+
         SKRect croppedDestRect;
-        if (PreviewSpriteFrames[spriteFrameIndex].OriginalSize.Y != PreviewSpriteFrames[spriteFrameIndex].WriteableBitmap.Info.Size.Height || PreviewSpriteFrames[spriteFrameIndex].OriginalSize.X != PreviewSpriteFrames[spriteFrameIndex].WriteableBitmap.Info.Size.Width)
+        if (PreviewSpriteFrames[spriteFrameIndex].OriginalSize.Y != bitmap.Info.Size.Height || PreviewSpriteFrames[spriteFrameIndex].OriginalSize.X != bitmap.Info.Size.Width)
         {
             float cx = axisX + ((offset.X + PreviewSpriteFrames[spriteFrameIndex].CroppedRect.Left) * zoom);
             float cy = axisY - ((offset.Y - PreviewSpriteFrames[spriteFrameIndex].CroppedRect.Top) * zoom);
@@ -1030,7 +1065,7 @@ public sealed partial class FrameCoordinateEditor : UserControl
 
         paint.Color = new SKColor(255, 255, 255, (byte)(alpha * 255f));
  
-        canvas.DrawBitmap(PreviewSpriteFrames[spriteFrameIndex].WriteableBitmap, sourceRect, clippedDest, paint);
+        canvas.DrawBitmap(bitmap, sourceRect, clippedDest, paint);
 
         return destRect;
         

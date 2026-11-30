@@ -24,11 +24,13 @@
                 Height="156"
                 MinWidth="126"
                 MinHeight="126">
+
                 <Grid>
                     <Border
                         Margin="4,0,0,4"
                         HorizontalAlignment="Stretch"
                         VerticalAlignment="Stretch"
+                        Background="{ThemeResource AcrylicBackgroundFillColorBaseBrush}"
                         BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
                         BorderThickness="1">
                         <skia:SKSwapChainPanel

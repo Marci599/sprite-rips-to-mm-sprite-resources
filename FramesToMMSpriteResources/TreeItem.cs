@@ -16,7 +16,19 @@ namespace FramesToMMSpriteResources
 
         public ItemDepth Depth { get; set; }
 
-        public string CountText { get; set; }
+        private string _countText = "";
+        public string CountText
+        {
+            get => _countText;
+            set
+            {
+                if (_countText != value)
+                {
+                    _countText = value;
+                    PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(CountText)));
+                }
+            }
+        }
 
         public int Count;
 

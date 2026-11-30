@@ -51,7 +51,10 @@ You can download this example that contains a subject with raw frames: [V_Yoshi]
 - Note that the Jump animation is just a placeholder.
 
 ### Understand how this program manages your files
-Right now, when the window gets unfocused, it saves everything, and the next time the inside of the window gets clicked, it reloads everything. This can get a little slow with big projects, and it creates another issue as well: If there is a copying (or any file / folder related) process in the background that finishes while the program is focused, it's not going to detect those changes until the program gets unfocused, and clicked inside again. This is something I want to change in the future.
+The program watches your working directory. When files or folders get added, removed, renamed or changed (even while the program is focused, for example when a copy finishes in the background), only the affected subject, animation or frames get reloaded.
+
+- Your settings are saved into the `config.json` and `interface.json` files inside your folders when the window loses focus and when the program gets closed. If you edit these files by hand, the program picks up the changes.
+- Folders whose names start with `_` are ignored (for example `_generated`).
 
 ### Watermark
 
