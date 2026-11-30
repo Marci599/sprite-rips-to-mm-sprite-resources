@@ -503,6 +503,50 @@
                                                             Style="{StaticResource HelperTextStyle}"
                                                             Text="If enabled, the offsets will be adjusted to account for any cropping that was done" />
                                                     </StackPanel>
+                                                    <!--  Only shown when the animation has exactly one frame: the frames are made in memory while generating  -->
+                                                    <StackPanel
+                                                        x:Name="RotatingFramesPanel"
+                                                        Spacing="4"
+                                                        Visibility="Collapsed">
+
+                                                        <Grid x:Name="RotatingFramesGrid" ColumnSpacing="8">
+                                                            <Grid.ColumnDefinitions>
+                                                                <ColumnDefinition Width="*" />
+                                                                <ColumnDefinition Width="*" />
+                                                                <ColumnDefinition Width="*" />
+                                                            </Grid.ColumnDefinitions>
+                                                            <local:CustomNumberBox
+                                                                x:Name="RotatingFrameCountNumberBox"
+                                                                Grid.Column="0"
+                                                                Header="Rotating count"
+                                                                Maximum="360"
+                                                                Minimum="1"
+                                                                PlaceholderText="1" />
+                                                            <ComboBox
+                                                                x:Name="RotatingAngleComboBox"
+                                                                Grid.Column="1"
+                                                                MinWidth="0"
+                                                                HorizontalAlignment="Stretch"
+                                                                Header="Angle"
+                                                                IsEnabled="False"
+                                                                SelectedIndex="0">
+                                                                <x:String>180°</x:String>
+                                                                <x:String>90°</x:String>
+                                                            </ComboBox>
+                                                            <local:CustomNumberBox
+                                                                x:Name="RotatingDarkeningNumberBox"
+                                                                Grid.Column="2"
+                                                                Header="Darkening percent"
+                                                                IsEnabled="False"
+                                                                Maximum="100"
+                                                                Minimum="0"
+                                                                PlaceholderText="0" />
+                                                        </Grid>
+                                                        <TextBlock
+                                                            x:Name="RotatingFramesHelperText"
+                                                            Style="{StaticResource HelperTextStyle}"
+                                                            Text="Turns the only frame around its origin like a flat card." />
+                                                    </StackPanel>
                                                     <StackPanel Spacing="4">
                                                         <CheckBox x:Name="RegenerateCheckBox" Content="Regenerate frame properties" />
                                                         <TextBlock

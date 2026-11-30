@@ -41,12 +41,33 @@ namespace FramesToMMSpriteResources
         [JsonPropertyName("processing_overwrite")]
         public ProcessingConfig? ProcessingOverwrite = null;
 
+        // Only used when the animation has exactly one frame: then the turning frames are made from it in memory while generating
+        [JsonPropertyName("rotating_frames")]
+        public RotatingFramesConfig RotatingFrames = new();
+
         public AnimationConfig() { }
 
         public AnimationInterfaceConfig GetInterfaceConfig()
         {
             return (InterfaceConfig as AnimationInterfaceConfig)!;
     }
+    }
+
+    public class RotatingFramesConfig
+    {
+        // The total frame count, the original included. 1 means no rotating frames.
+        [JsonPropertyName("frame_count")]
+        public int FrameCount = 1;
+
+        // 180 or 90 (degrees)
+        [JsonPropertyName("angle")]
+        public int Angle = 180;
+
+        // The opacity (0-100) of the black overlay when the frame is seen from its edge
+        [JsonPropertyName("darkening")]
+        public int Darkening = 0;
+
+        public RotatingFramesConfig() { }
     }
 
     public class RecoverCroppedOffset

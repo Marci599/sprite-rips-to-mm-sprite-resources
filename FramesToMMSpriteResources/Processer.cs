@@ -170,6 +170,23 @@ namespace FramesToMMSpriteResources
 
                 var (spritePaths, spriteFrameConfigs) = GetSpriteFrames(animationPath, animationConfig);
 
+                // An animation's only frame can be turned around like a card: those frames are only made here, in memory.
+                // Every one of them is made from the original file; the first one is the original itself.
+                RotatingFramesConfig? rotatingFrames = GetRotatingFramesToGenerate(animationPath, animationConfig);
+                if (rotatingFrames != null && spritePaths.Length == 1)
+                {
+                    int rotatingFrameCount = RotatingFrameGenerator.GetFrameCount(rotatingFrames);
+                    FrameConfig originalFrameConfig = spriteFrameConfigs[0];
+                    spritePaths = Enumerable.Repeat(spritePaths[0], rotatingFrameCount).ToArray();
+                    spriteFrameConfigs = Enumerable.Range(0, rotatingFrameCount)
+                        .Select(index => index == 0 ? originalFrameConfig : (FrameConfig)originalFrameConfig.Clone())
+                        .ToArray();
+                }
+                else
+                {
+                    rotatingFrames = null;
+                }
+
                 // Summed up front: adding to it inside the parallel loop would lose increments
                 int spritesCountMultiplied = spriteFrameConfigs.Sum(frameConfig => frameConfig.MultipyDelayBy);
 
@@ -207,8 +224,40 @@ namespace FramesToMMSpriteResources
                             currentParsedColor = parsedBackgroundColor;
                         }
                         
-                        if (processingConfig.RemoveBackground && currentParsedColor != null && currentParsedColor.Value.a != 0)
-                                RemoveColorWithThreshold(working, processingConfig, currentParsedColor.Value);
+                        bool backgroundRemoved = processingConfig.RemoveBackground && currentParsedColor != null && currentParsedColor.Value.a != 0;
+                        if (backgroundRemoved)
+                                RemoveColorWithThreshold(working, processingConfig, currentParsedColor!.Value);
+
+                        if (rotatingFrames != null && i > 0)
+                        {
+                            // Where the card doesn't cover the frame: transparent if the background is already removed, the background color otherwise,
+                            // so cropping treats it like the original's background. The background isn't darkened either.
+                            uint fillPixel = 0;
+                            Func<uint, bool> isBackground = _ => false;
+                            if (!backgroundRemoved && currentParsedColor != null)
+                            {
+                                var (bgR, bgG, bgB, bgA) = currentParsedColor.Value;
+                                fillPixel = bgB | ((uint)bgG << 8) | ((uint)bgR << 16) | ((uint)bgA << 24);
+                                int colorThreshold = processingConfig.ColorThreshold;
+                                isBackground = pixel => ColorHelper.IsWithinThreshold(
+                                    (byte)(pixel >> 16), (byte)(pixel >> 8), (byte)pixel, (byte)(pixel >> 24),
+                                    bgR, bgG, bgB, bgA, colorThreshold);
+                            }
+
+                            // The axis goes through the frame's origin, and the generated frame's origin stays on it
+                            SKBitmap rotated = RotatingFrameGenerator.Create(
+                                working,
+                                -frameOffset.X,
+                                RotatingFrameGenerator.GetAngle(rotatingFrames, i),
+                                rotatingFrames.Darkening / 100.0,
+                                fillPixel,
+                                isBackground,
+                                out int halfWidth);
+                            working.Dispose();
+                            working = rotated;
+                            frameOffset = new IntVector2(-halfWidth, frameOffset.Y);
+                            originalSize = new IntVector2(working.Width, working.Height);
+                        }
 
                         if (processingConfig.ResizeToPercent != 100 && processingConfig.ResizeToPercent > 0)
                         {
@@ -800,6 +849,16 @@ namespace FramesToMMSpriteResources
             }
 
             return (paths.ToArray(), configs.ToArray());
+        }
+
+        // The rotating frames settings, if the frame count is more than 1 and the animation has exactly one frame
+        private static RotatingFramesConfig? GetRotatingFramesToGenerate(string animationPath, AnimationConfig animationConfig)
+        {
+            RotatingFramesConfig? config = animationConfig.RotatingFrames;
+            if (!RotatingFrameGenerator.IsActive(config))
+                return null;
+
+            return Directory.GetFiles(animationPath, "*.png").Length == 1 ? config : null;
         }
 
         // A frame that appeared after the program last listed the frames gets the same config it would get there

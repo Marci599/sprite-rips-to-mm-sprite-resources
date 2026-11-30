@@ -284,6 +284,7 @@ namespace FramesToMMSpriteResources
             ApplyPendingWorkingPathChange();
 
             LoopTypeComboBox.IsDropDownOpen = false;
+            RotatingAngleComboBox.IsDropDownOpen = false;
             ProcessingCardControl.GetMipmapComboBox.IsDropDownOpen = false;
             ProcessingCardControl.GetSamplingComboBox.IsDropDownOpen = false;
             ProcessingOverwriteCardControl.GetMipmapComboBox.IsDropDownOpen = false;
@@ -387,6 +388,8 @@ namespace FramesToMMSpriteResources
             ProcessingOverwriteCardControl.GetProcessingColorHelperText.Visibility = visibility;
             ProcessingOverwriteCardControl.GetProcessingCroppingHelperText1.Visibility = visibility;
             ProcessingOverwriteCardControl.GetProcessingCroppingHelperText2.Visibility = visibility;
+
+            RotatingFramesHelperText.Visibility = visibility;
 
         }
 
@@ -1625,6 +1628,7 @@ namespace FramesToMMSpriteResources
             }
 
             UpdateOverwriteUI(configToSetFrom);
+            DisplayRotatingFramesConfig(animationConfig);
         }
 
         void UpdateOverwriteUI(ProcessingConfig configToSetFrom)
