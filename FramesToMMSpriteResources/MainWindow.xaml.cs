@@ -960,12 +960,27 @@ namespace FramesToMMSpriteResources
             subjectTreeItem.CountText = framesSum.ToString();
         }
 
+        // Removes the entries whose folder is gone, and puts the rest in the folders' order (the tree's order).
+        // A new entry would be added to the end of the dictionary (or into the hole of a removed one), but the order matters:
+        // it's the order the configs are saved in. Same instance, so every reference to it sees the new order.
         static void PruneMissing<T>(Dictionary<string, T> dictionary, List<string> existingNames)
         {
-            var existing = new HashSet<string>(existingNames);
-            foreach (string key in dictionary.Keys.Where(key => !existing.Contains(key)).ToList())
+            var ordered = new List<KeyValuePair<string, T>>(dictionary.Count);
+            foreach (string name in existingNames)
             {
-                dictionary.Remove(key);
+                if (dictionary.TryGetValue(name, out T? value))
+                {
+                    ordered.Add(new KeyValuePair<string, T>(name, value));
+                }
+            }
+
+            if (ordered.Count == dictionary.Count && dictionary.Keys.SequenceEqual(ordered.Select(pair => pair.Key)))
+                return;
+
+            dictionary.Clear();
+            foreach (var (name, value) in ordered)
+            {
+                dictionary[name] = value;
             }
         }
 

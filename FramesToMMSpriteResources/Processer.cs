@@ -130,7 +130,9 @@ namespace FramesToMMSpriteResources
                 };
             }
 
-            foreach (var (animationName, animationConfig) in subjectConfig.AnimationConfigs!)
+            // In the folders' order (ABC, like the tree), not in the dictionary's: an animation added while the program runs
+            // would be at its end, and the order of the animations is the order they get exported in
+            foreach (var (animationName, animationConfig) in GetAnimationsInFolderOrder(subjectName))
             {
                 List<JsonObject>? list = null;
                 if (named != null && !animationConfig.Regenerate)
@@ -849,6 +851,25 @@ namespace FramesToMMSpriteResources
             }
 
             return (paths.ToArray(), configs.ToArray());
+        }
+
+        private static List<(string name, AnimationConfig config)> GetAnimationsInFolderOrder(string subjectName)
+        {
+            var animations = new List<(string name, AnimationConfig config)>();
+            Dictionary<string, AnimationConfig>? animationConfigs = subjectConfig.AnimationConfigs;
+            if (animationConfigs == null)
+                return animations;
+
+            var added = new HashSet<string>();
+            foreach (string directory in Directory.GetDirectories(Path.Combine(MainWindow.WorkingPath, subjectName)))
+            {
+                string name = Path.GetFileName(directory);
+                if (animationConfigs.TryGetValue(name, out AnimationConfig? animationConfig) && added.Add(name))
+                {
+                    animations.Add((name, animationConfig));
+                }
+            }
+            return animations;
         }
 
         // The rotating frames settings, if the frame count is more than 1 and the animation has exactly one frame
